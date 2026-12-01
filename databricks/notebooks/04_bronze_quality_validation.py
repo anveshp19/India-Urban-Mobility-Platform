@@ -58,6 +58,17 @@ for table_name in bronze_tables:
 
 print("\nTable Existence Validation Completed")
 
+missing_tables = [
+    table_name
+    for table_name, status in validation_results
+    if status != "PASS"
+]
+
+if missing_tables:
+    raise RuntimeError(
+        f"Bronze quality validation cannot continue; missing tables: {missing_tables}"
+    )
+
 # COMMAND ----------
 
 # ==========================================
@@ -103,6 +114,9 @@ metadata_columns = [
     "_ingestion_run_id",
     "_ingestion_timestamp"
 ]
+
+# Keep the null checks aligned with the business columns validated above.
+mandatory_columns = required_columns
 
 for table_name, expected_columns in required_columns.items():
 
@@ -216,9 +230,53 @@ print("\nDuplicate Validation Completed")
 
 # COMMAND ----------
 
-ingestion_run_id = "c1af71c4-a397-4381-95db-8274de795a31"
+import uuid
+import json
 
-print("Validating ingestion run:", ingestion_run_id)
+for widget_name, default_value in [
+    ("persist_reports", "false"),
+    ("feed_version", "HMRL_GTFS_BASELINE_70478_V1")
+]:
+    try:
+        dbutils.widgets.get(widget_name)
+    except Exception:
+        dbutils.widgets.text(widget_name, default_value)
+
+def get_widget_value(name):
+    return dbutils.widgets.get(name).strip()
+
+FEED_VERSION = get_widget_value("feed_version")
+EXPECTED_COUNTS_BY_FEED_VERSION = {
+    "HMRL_GTFS_BASELINE_70478_V1": {
+        "bronze_stops": 705,
+        "bronze_routes": 3,
+        "bronze_agency": 1,
+        "bronze_calendar": 3,
+        "bronze_trips": 2820,
+        "bronze_stop_times": 61236,
+        "bronze_shapes": 2450,
+        "bronze_fare_attributes": 10,
+        "bronze_fare_rules": 3249,
+        "bronze_feed_info": 1
+    }
+}
+if FEED_VERSION not in EXPECTED_COUNTS_BY_FEED_VERSION:
+    raise RuntimeError(
+        f"Unknown feed_version {FEED_VERSION!r}; add an explicit "
+        "per-table count profile before validating this feed."
+    )
+
+baseline_counts = EXPECTED_COUNTS_BY_FEED_VERSION[FEED_VERSION]
+if set(baseline_counts) != set(bronze_tables):
+    raise RuntimeError(f"Incomplete per-table count profile: {FEED_VERSION}")
+if (
+    FEED_VERSION == "HMRL_GTFS_BASELINE_70478_V1"
+    and sum(baseline_counts.values()) != 70478
+):
+    raise RuntimeError("The 70,478 baseline profile total changed unexpectedly.")
+
+print("Validating feed profile:", FEED_VERSION)
+validation_run_id = str(uuid.uuid4())
 
 # COMMAND ----------
 
@@ -236,10 +294,24 @@ metadata_columns = [
 ]
 
 metadata_validation_results = []
+run_ids_by_table = {}
 
 for table_name in bronze_tables:
 
     df = spark.table(f"anvesh.default.{table_name}")
+
+    distinct_run_ids = {
+        row["_ingestion_run_id"]
+        for row in df.select("_ingestion_run_id").distinct().collect()
+        if row["_ingestion_run_id"] is not None
+    }
+    if len(distinct_run_ids) != 1:
+        raise RuntimeError(
+            f"Expected one non-null current ingestion run ID in "
+            f"{table_name}; found {len(distinct_run_ids)}."
+        )
+    table_run_id = next(iter(distinct_run_ids))
+    run_ids_by_table[table_name] = table_run_id
 
     total_records = df.count()
 
@@ -256,7 +328,7 @@ for table_name in bronze_tables:
     invalid_records = df.filter(null_condition).count()
 
     wrong_run_records = df.filter(
-        col("_ingestion_run_id") != ingestion_run_id
+        col("_ingestion_run_id") != table_run_id
     ).count()
 
     status = (
@@ -285,22 +357,87 @@ print("\nMetadata Validation Completed")
 # SOURCE-TO-BRONZE RECORD COUNT VALIDATION
 # ==========================================
 
-expected_counts = {
-    "bronze_stops": 705,
-    "bronze_routes": 3,
-    "bronze_agency": 1,
-    "bronze_calendar": 3,
-    "bronze_trips": 2820,
-    "bronze_stop_times": 61236,
-    "bronze_shapes": 2450,
-    "bronze_fare_attributes": 10,
-    "bronze_fare_rules": 3249,
-    "bronze_feed_info": 1
+audit_table = "anvesh.default.bronze_ingestion_audit"
+audit_df = spark.table(audit_table)
+audit_required = {
+    "run_id", "target_table", "record_count", "status",
+    "started_at", "completed_at"
 }
+missing_audit_columns = audit_required - set(audit_df.columns)
+if missing_audit_columns:
+    raise RuntimeError(
+        f"Audit schema is missing required columns: "
+        f"{sorted(missing_audit_columns)}"
+    )
 
 count_validation_results = []
 
-for table_name, expected_count in expected_counts.items():
+for table_name in bronze_tables:
+    full_table_name = f"anvesh.default.{table_name}"
+    table_run_id = run_ids_by_table[table_name]
+    attempts = (
+        audit_df
+        .filter(
+            (col("target_table") == full_table_name) &
+            (col("run_id") == table_run_id)
+        )
+        .select(
+            "run_id", "target_table", "record_count", "status",
+            "started_at", "completed_at"
+        )
+        .collect()
+    )
+    if not attempts:
+        raise RuntimeError(
+            f"No audit attempt for {full_table_name}, run {table_run_id}."
+        )
+    if any(
+        row["started_at"] is None or row["completed_at"] is None
+        for row in attempts
+    ):
+        raise RuntimeError(
+            f"Cannot deterministically resolve incomplete audit timestamps "
+            f"for {full_table_name}, run {table_run_id}."
+        )
+
+    intervals = sorted(
+        attempts,
+        key=lambda row: (row["started_at"], row["completed_at"])
+    )
+    if len({
+        (row["started_at"], row["completed_at"])
+        for row in intervals
+    }) != len(intervals):
+        raise RuntimeError(
+            f"Ambiguous duplicate audit attempt timestamps for "
+            f"{full_table_name}, run {table_run_id}."
+        )
+    for previous, current in zip(intervals, intervals[1:]):
+        if current["started_at"] < previous["completed_at"]:
+            raise RuntimeError(
+                f"Overlapping audit attempts cannot be ordered reliably "
+                f"for {full_table_name}, run {table_run_id}."
+            )
+
+    latest_attempt = intervals[-1]
+    if latest_attempt["status"] != "SUCCESS":
+        raise RuntimeError(
+            f"Latest audit attempt failed for {full_table_name}, "
+            f"run {table_run_id}: {latest_attempt['status']}."
+        )
+    audit_count = latest_attempt["record_count"]
+    if audit_count is None:
+        raise RuntimeError(
+            f"Latest successful audit attempt has no record count for "
+            f"{full_table_name}, run {table_run_id}."
+        )
+
+    expected_count = baseline_counts[table_name]
+    if audit_count != expected_count:
+        raise RuntimeError(
+            f"Audit count {audit_count} does not match feed profile count "
+            f"{expected_count} for {table_name} ({FEED_VERSION})."
+        )
 
     df = spark.table(f"anvesh.default.{table_name}")
 
@@ -453,30 +590,48 @@ bronze_quality_df.groupBy(
 # SAVE BRONZE QUALITY REPORT
 # ==========================================
 
-target_table = "anvesh.default.bronze_quality_report"
-
-(
-    bronze_quality_df.write
-    .format("delta")
-    .mode("overwrite")
-    .saveAsTable(target_table)
+target_table = (
+    "anvesh.default.bronze_quality_report"
 )
 
-print("Quality report saved successfully!")
-print("Target table:", target_table)
-print("Total report records:", spark.table(target_table).count())
+persist_reports = (
+    get_widget_value("persist_reports").lower() == "true"
+)
+
+if persist_reports:
+    (
+        bronze_quality_df.write
+        .format("delta")
+        .mode("overwrite")
+        .saveAsTable(target_table)
+    )
+
+    print("Quality report saved successfully!")
+    print("Target table:", target_table)
+    print("Total report records:", spark.table(target_table).count())
+else:
+    print("Report persistence disabled; validation remains read-only.")
 
 # COMMAND ----------
 
-# MAGIC %sql
-# MAGIC SELECT
-# MAGIC     validation_type,
-# MAGIC     status,
-# MAGIC     COUNT(*) AS total_checks,
-# MAGIC     SUM(failed_records) AS total_failures
-# MAGIC FROM anvesh.default.bronze_quality_report
-# MAGIC GROUP BY validation_type, status
-# MAGIC ORDER BY validation_type;
+if persist_reports:
+    spark.sql(f"""
+        SELECT
+            validation_type,
+            status,
+            COUNT(*) AS total_checks,
+            SUM(failed_records) AS total_failures
+        FROM {target_table}
+        GROUP BY validation_type, status
+        ORDER BY validation_type
+    """).show(truncate=False)
+else:
+    display(
+        bronze_quality_df
+        .groupBy("validation_type", "status")
+        .count()
+        .orderBy("validation_type", "status")
+    )
 
 # COMMAND ----------
 
@@ -484,24 +639,16 @@ print("Total report records:", spark.table(target_table).count())
 # VALIDATION RUN INITIALIZATION
 # ==========================================
 
-import uuid
 from datetime import datetime, timezone
 
 # Unique validation execution ID
-validation_run_id = str(uuid.uuid4())
-
-# Bronze ingestion run being validated
-source_ingestion_run_id = (
-    "c1af71c4-a397-4381-95db-8274de795a31"
-)
-
 # Validation execution timestamp
 validation_timestamp = datetime.now(timezone.utc)
 
 print("Validation Run Initialized")
 print("--------------------------------")
 print("Validation Run ID:", validation_run_id)
-print("Source Ingestion Run ID:", source_ingestion_run_id)
+print("Per-table source run IDs:", run_ids_by_table)
 print("Validation Timestamp:", validation_timestamp)
 
 # COMMAND ----------
@@ -516,7 +663,7 @@ enriched_report_records = [
         record[3],
         record[4],
         validation_run_id,
-        source_ingestion_run_id,
+        run_ids_by_table[record[0]],
         validation_timestamp.replace(tzinfo=None)
     )
     for record in report_records
@@ -573,56 +720,80 @@ display(enriched_quality_df.limit(5))
 
 target_table = "anvesh.default.bronze_quality_history"
 
-(
-    enriched_quality_df.write
-    .format("delta")
-    .mode("append")
-    .saveAsTable(target_table)
-)
+if persist_reports:
+    (
+        enriched_quality_df.write
+        .format("delta")
+        .mode("append")
+        .saveAsTable(target_table)
+    )
 
-print("Historical quality report saved!")
-print("Target table:", target_table)
+    print("Historical quality report saved!")
+    print("Target table:", target_table)
 
-print(
-    "Total historical records:",
-    spark.table(target_table).count()
-)
-
-# COMMAND ----------
-
-# MAGIC %sql
-# MAGIC SELECT
-# MAGIC     validation_run_id,
-# MAGIC     source_ingestion_run_id,
-# MAGIC     validation_type,
-# MAGIC     status,
-# MAGIC     COUNT(*) AS total_checks,
-# MAGIC     SUM(failed_records) AS total_failures
-# MAGIC FROM anvesh.default.bronze_quality_history
-# MAGIC GROUP BY
-# MAGIC     validation_run_id,
-# MAGIC     source_ingestion_run_id,
-# MAGIC     validation_type,
-# MAGIC     status
-# MAGIC ORDER BY validation_type;
+    print(
+        "Total historical records:",
+        spark.table(target_table).count()
+    )
+else:
+    print("Historical report persistence disabled.")
 
 # COMMAND ----------
 
-# MAGIC %sql
-# MAGIC SELECT
-# MAGIC     COUNT(*) AS total_records,
-# MAGIC     COUNT(DISTINCT validation_run_id) AS validation_runs,
-# MAGIC     COUNT(DISTINCT source_ingestion_run_id) AS ingestion_runs
-# MAGIC FROM anvesh.default.bronze_quality_history;
+if persist_reports:
+    spark.sql("""
+        SELECT
+            validation_run_id,
+            source_ingestion_run_id,
+            validation_type,
+            status,
+            COUNT(*) AS total_checks,
+            SUM(failed_records) AS total_failures
+        FROM anvesh.default.bronze_quality_history
+        GROUP BY
+            validation_run_id,
+            source_ingestion_run_id,
+            validation_type,
+            status
+        ORDER BY validation_type
+    """).show(truncate=False)
+else:
+    display(
+        enriched_quality_df
+        .groupBy("validation_type", "status")
+        .count()
+        .orderBy("validation_type", "status")
+    )
 
 # COMMAND ----------
 
-# MAGIC %sql
-# MAGIC SELECT
-# MAGIC     COUNT(*) AS total_records,
-# MAGIC     COUNT(DISTINCT validation_run_id) AS validation_runs,
-# MAGIC     COUNT(DISTINCT source_ingestion_run_id) AS ingestion_runs
-# MAGIC FROM anvesh.default.bronze_quality_history;
+if persist_reports:
+    spark.sql("""
+        SELECT
+            COUNT(*) AS total_records,
+            COUNT(DISTINCT validation_run_id) AS validation_runs,
+            COUNT(DISTINCT source_ingestion_run_id) AS ingestion_runs
+        FROM anvesh.default.bronze_quality_history
+    """).show()
+else:
+    print("Current in-memory validation rows:", enriched_quality_df.count())
+
+# COMMAND ----------
+
+if persist_reports:
+    spark.sql("""
+        SELECT
+            COUNT(*) AS total_records,
+            COUNT(DISTINCT validation_run_id) AS validation_runs,
+            COUNT(DISTINCT source_ingestion_run_id) AS ingestion_runs
+        FROM anvesh.default.bronze_quality_history
+    """).show()
+else:
+    print(
+        "Current validation run IDs:",
+        validation_run_id,
+        run_ids_by_table
+    )
 
 # COMMAND ----------
 
@@ -639,7 +810,7 @@ def check_validation_status(validation_df):
     )
 
     if failed_count > 0:
-        raise Exception(
+        raise RuntimeError(
             f"DATA QUALITY FAILED! "
             f"{failed_count} validation checks failed."
         )
@@ -667,7 +838,14 @@ display(failed_test_df)
 
 # COMMAND ----------
 
-check_validation_status(failed_test_df)
+try:
+    check_validation_status(failed_test_df)
+except RuntimeError as expected_error:
+    print("Expected simulated quality failure:", str(expected_error))
+else:
+    raise AssertionError(
+        "Simulated failed validation unexpectedly passed."
+    )
 
 # COMMAND ----------
 
@@ -682,7 +860,7 @@ failed_test_df.groupBy("status").count().show()
 # COMMAND ----------
 
 check_validation_status(
-    spark.table("anvesh.default.bronze_quality_history")
+    enriched_quality_df
 )
 
 # COMMAND ----------
@@ -690,7 +868,7 @@ check_validation_status(
 from pyspark.sql.functions import col, lit
 
 failed_quality_report = (
-    spark.table("anvesh.default.bronze_quality_history")
+    enriched_quality_df
     .limit(1)
     .withColumn("status", lit("FAIL"))
     .withColumn("failed_records", lit(5))
@@ -741,6 +919,13 @@ def bronze_quality_gate(quality_df):
     print("Downstream processing is allowed.")
 
 print("Pipeline gate function defined successfully")
+
+bronze_quality_gate(enriched_quality_df)
+dbutils.notebook.exit(json.dumps({
+    "status": "SUCCESS",
+    "validation_run_id": validation_run_id,
+    "total_checks": enriched_quality_df.count()
+}))
 
 # COMMAND ----------
 

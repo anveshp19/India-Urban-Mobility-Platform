@@ -376,10 +376,12 @@ display(top_3_distances)
 # COMMAND ----------
 
 from datetime import datetime, timezone
+import json
 import uuid
 
 PIPELINE_NAME = "india_urban_mobility_pipeline"
 PIPELINE_RUN_ID = str(uuid.uuid4())
+BRONZE_FEED_VERSION = "HMRL_GTFS_BASELINE_70478_V1"
 
 WORKSPACE_FOLDER = "/Users/anveshp222002@gmail.com"
 
@@ -410,7 +412,7 @@ TIMEOUT_SECONDS = 3600
 pipeline_results = []
 
 
-def execute_notebook(task_name, notebook_path):
+def execute_notebook(task_name, notebook_path, arguments=None):
 
     print("\n" + "=" * 60)
     print(f"STARTING TASK: {task_name}")
@@ -421,14 +423,42 @@ def execute_notebook(task_name, notebook_path):
     start_time = time.time()
 
     try:
-        result = dbutils.notebook.run(
+        run_arguments = {
+            "pipeline_run_id": PIPELINE_RUN_ID,
+            "pipeline_name": PIPELINE_NAME
+        }
+        if arguments:
+            run_arguments.update(arguments)
+        if task_name == "bronze_quality":
+            run_arguments.update({
+                "persist_reports": "true",
+                "feed_version": BRONZE_FEED_VERSION
+            })
+
+        raw_result = dbutils.notebook.run(
             notebook_path,
             TIMEOUT_SECONDS,
-            {
-                "pipeline_run_id": PIPELINE_RUN_ID,
-                "pipeline_name": PIPELINE_NAME
-            }
+            run_arguments
         )
+
+        result = raw_result
+        if task_name == "bronze_quality":
+            try:
+                result = json.loads(raw_result)
+            except (TypeError, ValueError) as error:
+                raise RuntimeError(
+                    f"Notebook 04 returned invalid JSON: {raw_result!r}"
+                ) from error
+            if (
+                not isinstance(result, dict)
+                or result.get("status") != "SUCCESS"
+                or not result.get("validation_run_id")
+                or result.get("total_checks") != 60
+            ):
+                raise RuntimeError(
+                    f"Notebook 04 returned an invalid success result: "
+                    f"{result!r}"
+                )
 
         execution_time = round(time.time() - start_time, 2)
 
@@ -438,7 +468,7 @@ def execute_notebook(task_name, notebook_path):
             "execution_time_seconds": execution_time,
             "started_at": started_at,
             "completed_at": datetime.now(timezone.utc),
-            "result": result,
+            "result": raw_result,
             "error": None
         }
 
@@ -446,7 +476,7 @@ def execute_notebook(task_name, notebook_path):
 
         print(f"TASK COMPLETED: {task_name}")
         print(f"Execution time: {execution_time} seconds")
-        print(f"Notebook result: {result}")
+        print(f"Notebook result: {raw_result}")
 
         return result
 
@@ -558,7 +588,10 @@ def run_pipeline():
             if bronze_ingestion_run_id is None:
                 raise Exception("Bronze ingestion Run ID missing.")
 
-            validate_bronze_quality(bronze_ingestion_run_id)
+            validate_bronze_quality(
+                result["validation_run_id"],
+                run_id_column="validation_run_id"
+            )
 
             print("BRONZE QUALITY GATE PASSED")
 
@@ -643,7 +676,10 @@ display(
 
 from pyspark.sql import functions as F
 
-def validate_bronze_quality(ingestion_run_id):
+def validate_bronze_quality(
+    ingestion_run_id,
+    run_id_column="source_ingestion_run_id"
+):
 
     history_table = "anvesh.default.bronze_quality_history"
 
@@ -652,7 +688,7 @@ def validate_bronze_quality(ingestion_run_id):
     latest_validation = (
         history_df
         .filter(
-            F.col("source_ingestion_run_id") == ingestion_run_id
+            F.col(run_id_column) == ingestion_run_id
         )
         .groupBy("validation_run_id")
         .agg(
@@ -674,7 +710,8 @@ def validate_bronze_quality(ingestion_run_id):
 
     if not results:
         raise Exception(
-            f"No Bronze quality results found for ingestion run {ingestion_run_id}"
+            f"No Bronze quality results found for "
+            f"{run_id_column}={ingestion_run_id}"
         )
 
     result = results[0]
@@ -1628,12 +1665,6 @@ run_pipeline_with_final_gold_gate()
 
 # COMMAND ----------
 
-# DBTITLE 1,Cell 47
-dbutils.notebook.run(
-    "/Users/anveshp222002@gmail.com/00_bronze_ingestion",
-    3600,
-    {}
-)
 
 # COMMAND ----------
 

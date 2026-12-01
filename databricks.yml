@@ -5,6 +5,42 @@
 bundle:
   name: India-Urban-Mobility-Platform
 
+# Sync the existing Bronze and Silver entry points, unified orchestration
+# entry point, and their required Python packages. No job or compute resource
+# is defined here.
+sync:
+  include:
+    - databricks/notebooks/00_bronze_ingestion.py
+    - databricks/notebooks/04_silver_transformation.py
+    - databricks/notebooks/13_unified_pipeline_orchestration.py
+    - ingestion/__init__.py
+    - ingestion/bronze/__init__.py
+    - ingestion/bronze/runtime_config.py
+    - ingestion/bronze/source_versions.py
+    - ingestion/bronze/staging_ingestion.py
+    - ingestion/bronze/manifest.py
+    - ingestion/bronze/staging_validation.py
+    - ingestion/bronze/orchestration.py
+    - ingestion/silver/__init__.py
+    - ingestion/silver/transforms.py
+    - ingestion/silver/pipeline.py
+    - ingestion/gold/__init__.py
+    - ingestion/gold/config.py
+    - ingestion/gold/transforms.py
+    - ingestion/gold/quality.py
+    - ingestion/gold/pipeline.py
+    - ingestion/orchestration/__init__.py
+    - ingestion/orchestration/execution_context.py
+    - ingestion/orchestration/retry.py
+    - ingestion/orchestration/monitoring.py
+    - ingestion/orchestration/stages.py
+    - ingestion/orchestration/pipeline.py
+    - ingestion/orchestration/incremental.py
+    - ingestion/quality/__init__.py
+    - ingestion/quality/core.py
+    - ingestion/quality/reconciliation.py
+    - ingestion/quality/spark_checks.py
+
 targets:
   dev:
     mode: development
